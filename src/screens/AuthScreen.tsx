@@ -187,7 +187,7 @@ export default function AuthScreen({onAuthSuccess}: Props) {
       <View style={styles.content}>
         {/* Logo */}
         <View style={styles.logoContainer}>
-          <Text style={styles.logo}>gptee.org</Text>
+          <Text style={styles.logo}>Teepin</Text>
           <Text style={styles.tagline}>gpt for everyone, free.</Text>
         </View>
 

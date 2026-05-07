@@ -100,7 +100,7 @@ export const Sidebar: React.FC<Props> = ({
           <View style={styles.branding}>
             <View style={styles.brandingHeader}>
               <View style={styles.brandingText}>
-                <Text style={styles.logo}>gptee.org</Text>
+                <Text style={styles.logo}>Teepin</Text>
                 <Text style={styles.tagline}>gpt for everyone, free.</Text>
               </View>
               <TouchableOpacity
