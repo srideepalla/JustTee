@@ -22,6 +22,7 @@ import {
 } from './PeerProtocol';
 import { WebRTCClient } from './WebRTCClient';
 import { RELAY_SERVER_URL } from '../config';
+import { getConnectedWallet, derivePeerId } from '../services/WalletService';
 
 // ── Config ────────────────────────────────────────────────────────────────────
 export const RELAY_URL = RELAY_SERVER_URL;
@@ -86,7 +87,7 @@ class RelayClient {
    * Update peer ID from store (single source of truth)
    * Called after successful authentication via handleAuthSuccess
    */
-  async updatePeerId(): Promise<void> {
+  async updatePeerIdFromWallet(walletAddress: string): Promise<void> {
     // Import store to read peerId
     const { useAppStore } = await import('../store/appStore');
     const newPeerId = useAppStore.getState().peerId;
