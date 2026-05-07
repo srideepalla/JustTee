@@ -166,4 +166,3 @@ const styles = StyleSheet.create({
     left: 0,
   },
 });
-//test
