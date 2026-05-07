@@ -22,12 +22,13 @@
 import { useAppStore } from '../store/appStore';
 import { webrtcBackgroundService } from './WebRTCBackgroundService';
 import { relayClient } from '../network/RelayClient';
+import { VisionWorkerService } from './VisionWorkerService';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { AppState, AppStateStatus } from 'react-native';
 
 const MODE_STATE_KEY = 'background_mode_state';
 
-type ModeType = 'none' | 'provider';
+type ModeType = 'none' | 'provider' | 'worker';
 
 interface ModeState {
   mode: ModeType;
@@ -153,6 +154,73 @@ class BackgroundModeManager {
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
+  // Worker Mode (Image Analysis via Relay)
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  async enableWorker(): Promise<void> {
+    console.log('[BackgroundModeManager] 🚀 Enabling Worker Mode...');
+
+    const { peerId, userProfile, visionModelsDownloaded } = useAppStore.getState();
+
+    if (!peerId) {
+      throw new Error('No peerId - user must be authenticated');
+    }
+
+    if (!visionModelsDownloaded) {
+      throw new Error('Vision models not downloaded - cannot enable worker mode');
+    }
+
+    // Disable current mode if active
+    if (this.state.mode !== 'none') {
+      console.log(`[BackgroundModeManager] Disabling ${this.state.mode} mode first...`);
+      await this.disable();
+    }
+
+    // Update state
+    this.state = {
+      mode: 'worker',
+      peerId,
+      displayName: userProfile?.displayName || 'GPTee User',
+      startedAt: Date.now(),
+    };
+
+    try {
+      // 1. Start foreground service (keeps process alive for task processing)
+      console.log('[BackgroundModeManager] Starting worker foreground service...');
+      await webrtcBackgroundService.startProviderMode(
+        this.state.peerId,
+        this.state.displayName,
+        'GPTee Worker Mode',
+        'Connected to coordinator • Waiting for vision tasks'
+      );
+
+      // 2. Start vision worker service
+      console.log('[BackgroundModeManager] Starting vision worker service...');
+      const coordinatorUrl = useAppStore.getState().coordinatorUrl;
+      const workerService = VisionWorkerService.getInstance();
+      await workerService.startWorkerMode(
+        this.state.peerId,
+        coordinatorUrl
+      );
+
+      // 3. Persist & sync
+      await this.saveState();
+      this.syncToStore();
+      this.notifyListeners();
+
+      console.log('[BackgroundModeManager] ✅ Worker Mode enabled globally');
+      useAppStore.getState().addLog('✅ Worker Mode enabled - processing vision tasks');
+
+    } catch (error: any) {
+      console.error('[BackgroundModeManager] ❌ Failed to enable worker mode:', error);
+      this.state.mode = 'none';
+      this.state.startedAt = null;
+      await this.saveState();
+      throw error;
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
   // Disable Current Mode
   // ═══════════════════════════════════════════════════════════════════════════
 
@@ -177,6 +245,10 @@ class BackgroundModeManager {
             providerModeEnabled: false,
           });
         }
+      } else if (currentMode === 'worker') {
+        // Stop vision worker service
+        const workerService = VisionWorkerService.getInstance();
+        await workerService.stopWorkerMode();
       }
 
       // Stop foreground service
@@ -210,6 +282,10 @@ class BackgroundModeManager {
 
   get isProviderMode(): boolean {
     return this.state.mode === 'provider';
+  }
+
+  get isWorkerMode(): boolean {
+    return this.state.mode === 'worker';
   }
 
   get isAnyModeActive(): boolean {
@@ -246,13 +322,15 @@ class BackgroundModeManager {
    */
   private syncToStore(): void {
     const isProviderMode = this.state.mode === 'provider';
+    const isWorkerMode = this.state.mode === 'worker';
 
     // Direct state update without triggering setters (avoids backend sync loop)
     useAppStore.setState({
       providerModeEnabled: isProviderMode,
+      imageWorkerEnabled: isWorkerMode,
     });
 
-    console.log(`[BackgroundModeManager] Store synced - provider: ${isProviderMode}`);
+    console.log(`[BackgroundModeManager] Store synced - provider: ${isProviderMode}, worker: ${isWorkerMode}`);
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -289,6 +367,8 @@ class BackgroundModeManager {
     try {
       if (this.state.mode === 'provider') {
         await this.enableProvider();
+      } else if (this.state.mode === 'worker') {
+        await this.enableWorker();
       }
 
       console.log('[BackgroundModeManager] ✅ Mode restarted');

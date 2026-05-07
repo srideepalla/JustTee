@@ -11,8 +11,12 @@ import ChatHistoryScreen from './src/screens/ChatHistoryScreen';
 import { ProfileScreen } from './src/screens/ProfileScreen';
 import AuthScreen from './src/screens/AuthScreen';
 import SplashScreen from './src/screens/SplashScreen';
+import { FaceRecognitionTestScreen } from './src/screens/FaceRecognitionTestScreen';
+import { ImageWorkerScreen } from './src/screens/ImageWorkerScreen';
 import { ChatMessage } from './src/network/PeerProtocol';
 import { ModelDownloadManager, AVAILABLE_MODELS } from './src/services/ModelDownloadManager';
+import { VisionWorkerService } from './src/services/VisionWorkerService';
+import { FaceRecognitionService } from './src/services/FaceRecognitionService';
 import { requestNotificationPermission } from './src/services/NotificationPermission';
 import { backgroundModeManager } from './src/services/BackgroundModeManager';
 
@@ -29,6 +33,8 @@ export default function App() {
   const [showProfile, setShowProfile] = useState(false);
   const [highlightModel, setHighlightModel] = useState<'llm' | 'vision' | null>(null);
   const [showChatHistory, setShowChatHistory] = useState(false);
+  const [showFaceTest, setShowFaceTest] = useState(false);
+  const [showImageWorker, setShowImageWorker] = useState(false);
   const [started, setStarted] = useState(false);
   const {
     setConnected,
@@ -56,6 +62,13 @@ export default function App() {
     connected,
     batteryThreshold,
     loadBatteryThreshold,
+    // Image Worker
+    loadImageWorkerEnabled,
+    loadCoordinatorUrl,
+    setImageWorkerStatus,
+    setImageWorkerStats,
+    updateImageWorkerStats,
+    setVisionModelsLoaded,
   } = useAppStore();
 
   // ── Load user profile and check model state on mount ──────────────────────
@@ -76,6 +89,8 @@ export default function App() {
       await loadUserProfile();
       await loadProviderModeEnabled();
       await loadLocalInferenceMode();
+      await loadImageWorkerEnabled();
+      await loadCoordinatorUrl();
 
       // Check model download state BEFORE loading settings (validation needs this)
       await checkModelDownloadState();
@@ -101,6 +116,8 @@ export default function App() {
         modelPath: path,
         modelDownloaded,
         providerModeEnabled,
+        imageWorkerEnabled,
+        visionModelsDownloaded,
       } = useAppStore.getState();
 
       // Initialize LLM for provider mode
@@ -117,6 +134,47 @@ export default function App() {
           addLog(`❌ LLM model load failed: ${error.message}`);
         }
       }
+
+      // Initialize vision models for worker mode
+      if (imageWorkerEnabled && visionModelsDownloaded) {
+        const faceService = FaceRecognitionService.getInstance();
+        if (!faceService.isReady()) {
+          addLog('⏳ Loading vision models for worker mode...');
+          try {
+            await faceService.initialize();
+            setVisionModelsLoaded(true);
+            addLog('✅ Vision models loaded successfully');
+          } catch (error: any) {
+            addLog(`❌ Vision models load failed: ${error.message}`);
+          }
+        }
+      }
+
+      // Initialize worker service and set up event listeners
+      const workerService = VisionWorkerService.getInstance();
+
+      // Set up event listeners for worker state changes
+      workerService.addEventListener('status_changed', (data: any) => {
+        console.log('[App] Worker status changed:', data.status);
+        setImageWorkerStatus(data.status);
+      });
+
+      workerService.addEventListener('stats_updated', (data: any) => {
+        console.log('[App] Worker stats updated:', data.stats);
+        setImageWorkerStats(data.stats);
+      });
+
+      workerService.addEventListener('task_completed', (data: any) => {
+        console.log('[App] Task completed:', data.taskId);
+        const stats = workerService.getStatistics();
+        setImageWorkerStats(stats);
+      });
+
+      workerService.addEventListener('task_failed', (data: any) => {
+        console.log('[App] Task failed:', data.taskId);
+        const stats = workerService.getStatistics();
+        setImageWorkerStats(stats);
+      });
 
       setDataLoaded(true); // Signal that data is loaded and we can connect
     };
@@ -391,6 +449,14 @@ export default function App() {
     );
   }
 
+  if (showFaceTest) {
+    return <FaceRecognitionTestScreen onBack={() => setShowFaceTest(false)} />;
+  }
+
+  if (showImageWorker) {
+    return <ImageWorkerScreen onBack={() => setShowImageWorker(false)} />;
+  }
+
   if (!started) {
     return <HomeScreen
       onSelectRole={handleStart}
@@ -398,6 +464,8 @@ export default function App() {
         setHighlightModel(highlight || null);
         setShowProfile(true);
       }}
+      onOpenFaceTest={() => setShowFaceTest(true)}
+      onOpenImageWorker={() => setShowImageWorker(true)}
     />;
   }
 

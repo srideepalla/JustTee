@@ -14,6 +14,7 @@ import {API_BASE_URL} from '../config';
 // Token storage keys
 const ACCESS_TOKEN_KEY = 'auth_access_token';
 const REFRESH_TOKEN_KEY = 'auth_refresh_token';
+const WALLET_ADDRESS_KEY = 'auth_wallet_address';
 
 /**
  * Get stored access token
@@ -30,15 +31,24 @@ export const getRefreshToken = async (): Promise<string | null> => {
 };
 
 /**
- * Store authentication tokens
+ * Get stored wallet address
+ */
+export const getWalletAddress = async (): Promise<string | null> => {
+  return await AsyncStorage.getItem(WALLET_ADDRESS_KEY);
+};
+
+/**
+ * Store authentication tokens and wallet address
  */
 export const storeAuthTokens = async (
   accessToken: string,
   refreshToken: string,
+  walletAddress: string,
 ): Promise<void> => {
   await Promise.all([
     AsyncStorage.setItem(ACCESS_TOKEN_KEY, accessToken),
     AsyncStorage.setItem(REFRESH_TOKEN_KEY, refreshToken),
+    AsyncStorage.setItem(WALLET_ADDRESS_KEY, walletAddress),
   ]);
 };
 
@@ -49,6 +59,7 @@ export const clearAuthTokens = async (): Promise<void> => {
   await Promise.all([
     AsyncStorage.removeItem(ACCESS_TOKEN_KEY),
     AsyncStorage.removeItem(REFRESH_TOKEN_KEY),
+    AsyncStorage.removeItem(WALLET_ADDRESS_KEY),
   ]);
 };
 

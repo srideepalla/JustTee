@@ -21,8 +21,11 @@ import { ModeInfoPopup } from '../components/ModeInfoPopup';
 import { FloatingDownloadButton } from '../components/FloatingDownloadButton';
 import { Sidebar } from '../components/Sidebar';
 import { relayClient } from '../network/RelayClient';
+import { VisionWorkerService } from '../services/VisionWorkerService';
+import { VisionModelDownloader } from '../services/VisionModelDownloader';
+import { FaceRecognitionService } from '../services/FaceRecognitionService';
 import { llamaEngine } from '../inference/LlamaEngine';
-import { RELAY_SERVER_URL } from '../config';
+import { COORDINATOR_URL, RELAY_SERVER_URL } from '../config';
 import { backgroundModeManager } from '../services/BackgroundModeManager';
 import { isBatteryOptimizationDisabled, openBatteryOptimizationSettings } from '../services/BatteryOptimization';
 import { BatteryOptimizationGuide } from '../components/BatteryOptimizationGuide';
@@ -31,9 +34,11 @@ import { checkNotificationPermission, requestNotificationPermission } from '../s
 interface Props {
   onSelectRole: () => void;
   onOpenProfile: (highlightModel?: 'llm' | 'vision') => void;
+  onOpenFaceTest?: () => void;
+  onOpenImageWorker?: () => void;
 }
 
-export default function HomeScreen({ onSelectRole, onOpenProfile }: Props) {
+export default function HomeScreen({ onSelectRole, onOpenProfile, onOpenFaceTest, onOpenImageWorker }: Props) {
   const connected = useAppStore((s) => s.connected);
   const modelDownloaded = useAppStore((s) => s.modelDownloaded);
   const modelLoaded = useAppStore((s) => s.modelLoaded);
@@ -58,6 +63,15 @@ export default function HomeScreen({ onSelectRole, onOpenProfile }: Props) {
   // Provider stats
   const providerModeStats = useAppStore((s) => s.providerModeStats);
 
+  // Image Worker state
+  const imageWorkerEnabled = useAppStore((s) => s.imageWorkerEnabled);
+  const setImageWorkerEnabled = useAppStore((s) => s.setImageWorkerEnabled);
+  const imageWorkerStatus = useAppStore((s) => s.imageWorkerStatus);
+  const imageWorkerStats = useAppStore((s) => s.imageWorkerStats);
+  const visionModelsDownloaded = useAppStore((s) => s.visionModelsDownloaded);
+  const visionModelsLoaded = useAppStore((s) => s.visionModelsLoaded);
+  const setVisionModelsDownloaded = useAppStore((s) => s.setVisionModelsDownloaded);
+  const setVisionModelsLoaded = useAppStore((s) => s.setVisionModelsLoaded);
   const setModelLoaded = useAppStore((s) => s.setModelLoaded);
   const modelPath = useAppStore((s) => s.modelPath);
   const setModelLoading = useAppStore((s) => s.setModelLoading);
@@ -66,12 +80,15 @@ export default function HomeScreen({ onSelectRole, onOpenProfile }: Props) {
   const [showLogs, setShowLogs] = useState(false);
   const [showSidebar, setShowSidebar] = useState(false);
   const [showModeInfo, setShowModeInfo] = useState(false);
+  const [selectedMode, setSelectedMode] = useState<'provider' | 'worker'>('provider');
   const [showFloatingDownload, setShowFloatingDownload] = useState(false);
+  const [floatingDownloadMode, setFloatingDownloadMode] = useState<'provider' | 'worker'>('provider');
   const [showBatteryGuide, setShowBatteryGuide] = useState(false);
   const [batteryGuideCallback, setBatteryGuideCallback] = useState<() => void>(() => () => {});
   const [greeting, setGreeting] = useState('');
   const [batteryLevel, setBatteryLevel] = useState(100);
   const [providerToggleLoading, setProviderToggleLoading] = useState(false);
+  const [workerToggleLoading, setWorkerToggleLoading] = useState(false);
 
   // Get time-based greeting - memoized for efficiency
   const getGreeting = useCallback(() => {
@@ -126,6 +143,17 @@ export default function HomeScreen({ onSelectRole, onOpenProfile }: Props) {
             : '⚠️ Provider mode disabled'
         );
       }
+
+      // Update worker mode if changed
+      const isWorkerMode = state.mode === 'worker';
+      if (isWorkerMode !== imageWorkerEnabled) {
+        setImageWorkerEnabled(isWorkerMode);
+        addLog(
+          isWorkerMode
+            ? '✅ Worker mode enabled'
+            : '⚠️ Worker mode disabled'
+        );
+      }
     });
 
     // Cleanup on unmount
@@ -133,7 +161,7 @@ export default function HomeScreen({ onSelectRole, onOpenProfile }: Props) {
       console.log('[HomeScreen] Cleaning up background mode manager listener');
       unsubscribe();
     };
-  }, [providerModeEnabled, setProviderModeEnabled, addLog]);
+  }, [providerModeEnabled, imageWorkerEnabled, setProviderModeEnabled, setImageWorkerEnabled, addLog]);
 
   // Handle provider mode toggle with battery check
   const handleProviderToggle = async (value: boolean) => {
@@ -190,6 +218,21 @@ export default function HomeScreen({ onSelectRole, onOpenProfile }: Props) {
       addLog(`ℹ️ Battery optimization check: ${isBatteryOptDisabled ? 'disabled' : 'enabled'}`);
 
       const enableProviderMode = async () => {
+        // MUTUAL EXCLUSIVITY: Disable worker mode if enabled
+        if (imageWorkerEnabled) {
+          await setImageWorkerEnabled(false);
+          const workerService = VisionWorkerService.getInstance();
+          await workerService.stopWorkerMode();
+          try {
+            const faceService = FaceRecognitionService.getInstance();
+            await faceService.release();
+          } catch (error) {
+            console.warn('Error releasing vision models:', error);
+          }
+          setVisionModelsLoaded(false);
+          addLog('⚠️ Worker mode disabled - provider mode enabled');
+        }
+
           // Load LLM model if not already loaded
           if (modelDownloaded && modelPath && !llamaEngine.isLoaded() && !llamaEngine.isLoading()) {
             Toast.show({
@@ -308,10 +351,189 @@ export default function HomeScreen({ onSelectRole, onOpenProfile }: Props) {
     }
   };
 
+  // Handle worker mode toggle
+  const handleWorkerToggle = async (value: boolean) => {
+    setWorkerToggleLoading(true);
+    try {
+      if (value) {
+        // Check if vision models are downloaded
+        if (!visionModelsDownloaded) {
+          // Show floating download button instead of navigating
+          setFloatingDownloadMode('worker');
+          setShowFloatingDownload(true);
+          return;
+        }
+
+      // Check battery level
+      try {
+        const level = await DeviceInfo.getBatteryLevel();
+        const batteryPercent = Math.round(level * 100);
+
+        if (batteryPercent < batteryThreshold) {
+          Toast.show({
+            type: 'error',
+            text1: 'battery too low',
+            text2: `please charge above ${batteryThreshold}% to enable worker mode`,
+            position: 'top',
+            visibilityTime: 4000,
+          });
+          return;
+        }
+      } catch (error) {
+        console.error('Error checking battery level:', error);
+      }
+
+      // Check notification permission first
+      const hasNotificationPermission = await checkNotificationPermission();
+      if (!hasNotificationPermission) {
+        console.log('[HomeScreen] Requesting notification permission...');
+        const granted = await requestNotificationPermission();
+        if (!granted) {
+          Toast.show({
+            type: 'error',
+            text1: 'notification permission required',
+            text2: 'please enable notifications to see background service status',
+            position: 'top',
+            visibilityTime: 4000,
+          });
+          return;
+        }
+      }
+
+      // Check if battery optimization is already disabled
+      const isBatteryOptDisabled = await isBatteryOptimizationDisabled();
+
+      const enableWorkerMode = async () => {
+        // MUTUAL EXCLUSIVITY: Disable provider mode if enabled
+        if (providerModeEnabled) {
+          // handleProviderToggle will handle model unloading
+          await handleProviderToggle(false);
+          addLog('⚠️ Provider mode disabled - worker mode enabled');
+        }
+
+        // Load vision models if not already loaded
+        if (!visionModelsLoaded) {
+          Toast.show({
+            type: 'info',
+            text1: 'loading vision models...',
+            text2: 'this may take a moment',
+            position: 'top',
+          });
+
+          try {
+            const faceService = FaceRecognitionService.getInstance();
+            await faceService.initialize();
+            setVisionModelsLoaded(true);
+            addLog('✅ Vision models loaded successfully');
+          } catch (error) {
+            Toast.show({
+              type: 'error',
+              text1: 'failed to load models',
+              text2: 'could not initialize vision models',
+              position: 'top',
+            });
+            addLog('❌ Failed to load vision models');
+            return;
+          }
+        }
+
+        // Start worker mode
+        try {
+          console.log('[HomeScreen] Starting worker mode');
+          addLog('🚀 Starting worker mode...');
+
+          await backgroundModeManager.enableWorker();
+
+          // State will be updated via listener
+          addLog('✅ Worker mode started - connected to coordinator');
+
+          Toast.show({
+            type: 'success',
+            text1: 'worker mode active',
+            text2: 'running in background',
+            position: 'top',
+          });
+
+          // Navigate to ImageWorkerScreen to complete setup
+          if (onOpenImageWorker) {
+            onOpenImageWorker();
+          }
+        } catch (error: any) {
+          console.error('[HomeScreen] Failed to start worker mode:', error);
+          addLog(`❌ Failed to start worker mode: ${error.message}`);
+
+          Toast.show({
+            type: 'error',
+            text1: 'failed to start',
+            text2: error.message,
+            position: 'top',
+          });
+        }
+      };
+
+      // Show guide only if battery optimization is not disabled
+      if (!isBatteryOptDisabled) {
+        setBatteryGuideCallback(() => enableWorkerMode);
+        setShowBatteryGuide(true);
+      } else {
+        await enableWorkerMode();
+      }
+    } else {
+      // Disabling worker mode
+      console.log('[HomeScreen] Disabling worker mode');
+      addLog('🛑 Stopping worker mode...');
+
+      try {
+        // Stop worker mode
+        await backgroundModeManager.disable();
+
+        // Stop the worker service
+        const workerService = VisionWorkerService.getInstance();
+        await workerService.stopWorkerMode();
+
+        // Release vision models if loaded
+        try {
+          const faceService = FaceRecognitionService.getInstance();
+          await faceService.release();
+          setVisionModelsLoaded(false);
+          addLog('✅ Vision models released');
+        } catch (error) {
+          console.warn('[HomeScreen] Error releasing vision models:', error);
+        }
+
+        // State will be updated via listener
+        addLog('✅ Worker mode stopped');
+
+        Toast.show({
+          type: 'info',
+          text1: 'worker mode disabled',
+          text2: 'background service stopped',
+          position: 'top',
+        });
+      } catch (error: any) {
+        console.error('[HomeScreen] Failed to stop worker mode:', error);
+        addLog(`❌ Failed to stop worker mode: ${error.message}`);
+      }
+    }
+    } finally {
+      setWorkerToggleLoading(false);
+    }
+  };
+
   // Load chat history and logs on mount
   useEffect(() => {
     loadChatHistory();
     loadLogs();
+  }, []);
+
+  // Check vision models status on mount
+  useEffect(() => {
+    const checkVisionModels = async () => {
+      const downloader = VisionModelDownloader.getInstance();
+      const downloaded = await downloader.areAllModelsDownloaded();
+      setVisionModelsDownloaded(downloaded);
+    };
+    checkVisionModels();
   }, []);
 
   // Monitor battery level
@@ -330,6 +552,100 @@ export default function HomeScreen({ onSelectRole, onOpenProfile }: Props) {
 
     return () => clearInterval(interval);
   }, []);
+
+  // Auto-start worker mode on app launch if enabled
+  useEffect(() => {
+    const autoStartWorker = async () => {
+      console.log('[HomeScreen] 🔍 Checking for auto-start worker mode...');
+      console.log('[HomeScreen] imageWorkerEnabled:', imageWorkerEnabled);
+      console.log('[HomeScreen] visionModelsDownloaded:', visionModelsDownloaded);
+      console.log('[HomeScreen] connected:', connected);
+
+      if (!imageWorkerEnabled) {
+        console.log('[HomeScreen] ❌ Worker mode not enabled in store - skipping auto-start');
+        return;
+      }
+
+      if (!visionModelsDownloaded) {
+        console.log('[HomeScreen] ❌ Vision models not downloaded - skipping auto-start');
+        return;
+      }
+
+      if (!connected) {
+        console.log('[HomeScreen] ❌ Not connected to relay - will retry when connected');
+        return;
+      }
+
+      // Check battery level
+      try {
+        const level = await DeviceInfo.getBatteryLevel();
+        const batteryPercent = Math.round(level * 100);
+        console.log('[HomeScreen] 🔋 Battery level:', batteryPercent);
+
+        if (batteryPercent < batteryThreshold) {
+          console.log(`[HomeScreen] ❌ Battery too low (${batteryPercent}% < ${batteryThreshold}%) - skipping auto-start`);
+          addLog(`⚠️ Worker mode auto-start skipped: battery too low (${batteryPercent}%)`);
+          return;
+        }
+      } catch (error) {
+        console.error('[HomeScreen] Error checking battery level:', error);
+      }
+
+      // Load vision models if not already loaded
+      if (!visionModelsLoaded) {
+        console.log('[HomeScreen] 📦 Loading vision models for auto-start...');
+        addLog('🔄 Auto-loading vision models...');
+
+        try {
+          const faceService = FaceRecognitionService.getInstance();
+          await faceService.initialize();
+          setVisionModelsLoaded(true);
+          console.log('[HomeScreen] ✅ Vision models loaded successfully');
+          addLog('✅ Vision models loaded successfully');
+        } catch (error) {
+          console.error('[HomeScreen] ❌ Failed to load vision models:', error);
+          addLog('❌ Failed to auto-load vision models');
+          return;
+        }
+      }
+
+      // Start worker service
+      console.log('[HomeScreen] 🚀 Auto-starting worker mode...');
+      addLog('🚀 Auto-starting worker mode...');
+
+      try {
+        const workerService = VisionWorkerService.getInstance();
+        const displayName = userProfile?.displayName || 'Anonymous';
+
+        console.log('[HomeScreen] Starting worker service with:', { displayName, coordinatorUrl: COORDINATOR_URL });
+        await workerService.startWorkerMode(displayName, COORDINATOR_URL);
+        console.log('[HomeScreen] ✅ Worker mode auto-started successfully');
+        addLog('✅ Worker mode auto-started successfully');
+
+        Toast.show({
+          type: 'success',
+          text1: 'worker mode active',
+          text2: 'contributing to network',
+          position: 'top',
+          visibilityTime: 3000,
+        });
+      } catch (error) {
+        console.error('[HomeScreen] ❌ Failed to auto-start worker mode:', error);
+        addLog(`❌ Failed to auto-start worker: ${error}`);
+        Toast.show({
+          type: 'error',
+          text1: 'worker auto-start failed',
+          text2: 'please restart manually',
+          position: 'top',
+          visibilityTime: 4000,
+        });
+      }
+    };
+
+    // Delay auto-start slightly to allow app initialization to complete
+    const timer = setTimeout(autoStartWorker, 2000);
+    return () => clearTimeout(timer);
+  }, [imageWorkerEnabled, visionModelsDownloaded, connected, visionModelsLoaded, batteryThreshold, userProfile?.displayName, addLog]);
 
   // Registration updates are handled globally in App.tsx
   // No need to duplicate here to avoid race conditions
@@ -409,16 +725,16 @@ export default function HomeScreen({ onSelectRole, onOpenProfile }: Props) {
         <ModeInfoPopup
           visible={showModeInfo}
           onClose={() => setShowModeInfo(false)}
-          mode="provider"
+          mode={selectedMode}
         />
 
         {/* Floating Download Button */}
         <FloatingDownloadButton
           visible={showFloatingDownload}
-          mode="provider"
+          mode={floatingDownloadMode}
           onDownload={() => {
             setShowFloatingDownload(false);
-            onOpenProfile('llm');
+            onOpenProfile(floatingDownloadMode === 'provider' ? 'llm' : 'vision');
           }}
           onDismiss={() => setShowFloatingDownload(false)}
         />
@@ -432,16 +748,20 @@ export default function HomeScreen({ onSelectRole, onOpenProfile }: Props) {
           </Text>
 
           {/* Guidance message */}
-          {!modelDownloaded && (
+          {(!modelDownloaded || !visionModelsDownloaded) && (
             <View style={styles.guidanceCard}>
               <Icon name="info" size={16} color={colors.terminal.green} />
               <Text style={styles.guidanceText}>
-                download llm model from settings to enable provider mode
+                {!modelDownloaded && !visionModelsDownloaded
+                  ? 'download models from settings to enable modes'
+                  : !modelDownloaded
+                  ? 'download llm model to enable provider mode'
+                  : 'download vision models to enable worker mode'}
               </Text>
             </View>
           )}
 
-          {/* Mode Cards */}
+          {/* 2-Column Mode Cards */}
           <View style={styles.modesGrid}>
             {/* Provider Mode Card */}
             <View style={styles.modeCard}>
@@ -450,7 +770,10 @@ export default function HomeScreen({ onSelectRole, onOpenProfile }: Props) {
                 <View style={styles.modeHeaderRight}>
                   <TouchableOpacity
                     style={styles.infoButton}
-                    onPress={() => setShowModeInfo(true)}
+                    onPress={() => {
+                      setSelectedMode('provider');
+                      setShowModeInfo(true);
+                    }}
                   >
                     <Icon name="info" size={16} color={colors.text.tertiary} />
                   </TouchableOpacity>
@@ -483,6 +806,55 @@ export default function HomeScreen({ onSelectRole, onOpenProfile }: Props) {
                     <View style={[styles.modeStatusDot, providerModeEnabled && styles.modeStatusActive]} />
                     <Text style={styles.modeStatusText}>
                       {providerModeEnabled ? 'online' : 'offline'}
+                    </Text>
+                  </View>
+                </View>
+              </View>
+            </View>
+
+            {/* Worker Mode Card */}
+            <View style={styles.modeCard}>
+              <View style={styles.modeHeader}>
+                <Text style={styles.modeTitle}>worker</Text>
+                <View style={styles.modeHeaderRight}>
+                  <TouchableOpacity
+                    style={styles.infoButton}
+                    onPress={() => {
+                      setSelectedMode('worker');
+                      setShowModeInfo(true);
+                    }}
+                  >
+                    <Icon name="info" size={16} color={colors.text.tertiary} />
+                  </TouchableOpacity>
+                  {workerToggleLoading ? (
+                    <ActivityIndicator size="small" color={colors.accent.primary} />
+                  ) : (
+                    <Switch
+                      value={imageWorkerEnabled}
+                      onValueChange={handleWorkerToggle}
+                      trackColor={{ false: colors.input.border, true: colors.accent.primary }}
+                      thumbColor={imageWorkerEnabled ? colors.button.secondaryText : colors.text.tertiary}
+                      style={styles.modeSwitch}
+                    />
+                  )}
+                </View>
+              </View>
+              <Text style={styles.modeDescription}>
+                process vision tasks
+              </Text>
+              <View style={styles.modeStats}>
+                <View style={styles.modeStat}>
+                  <Text style={styles.modeStatLabel}>processed</Text>
+                  <Text style={styles.modeStatValue}>
+                    {imageWorkerStats.tasksProcessed}
+                  </Text>
+                </View>
+                <View style={styles.modeStat}>
+                  <Text style={styles.modeStatLabel}>status</Text>
+                  <View style={styles.modeStatusContainer}>
+                    <View style={[styles.modeStatusDot, imageWorkerEnabled && styles.modeStatusActive]} />
+                    <Text style={styles.modeStatusText}>
+                      {imageWorkerStatus === 'online' ? 'online' : imageWorkerStatus === 'connecting' ? 'connecting' : 'offline'}
                     </Text>
                   </View>
                 </View>

@@ -22,10 +22,13 @@ import { colors, fonts } from '../theme/colors';
 import { Accordion } from '../components/Accordion';
 import { CustomModal, ModalType } from '../components/CustomModal';
 import { AnimatedCornerBorder } from '../components/AnimatedCornerBorder';
+import { VisionModelDownloader } from '../services/VisionModelDownloader';
+import { VISION_MODELS } from '../services/FaceRecognitionModels';
+import { VisionWorkerService } from '../services/VisionWorkerService';
+import { FaceRecognitionService } from '../services/FaceRecognitionService';
 import { llamaEngine } from '../inference/LlamaEngine';
 import Toast from 'react-native-toast-message';
-
-type ThermalStatus = 'nominal' | 'light' | 'moderate' | 'severe' | 'critical';
+import type { ThermalStatus } from '../services/ThermalMonitorService';
 import { checkNotificationPermission, requestNotificationPermission } from '../services/NotificationPermission';
 
 interface ProfileScreenProps {
@@ -52,10 +55,17 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({ onBack, highlightM
     loadBatteryThreshold,
     providerModeEnabled,
     setProviderModeEnabled,
+    imageWorkerEnabled,
+    setImageWorkerEnabled,
     userProfile,
     peerId,
     providerModeStats,
+    workerModeStats,
     loadNodeStats,
+    visionModelsDownloaded,
+    visionModelsLoaded,
+    setVisionModelsDownloaded,
+    setVisionModelsLoaded,
     setModelLoaded,
     addLog,
     connected,
@@ -67,7 +77,11 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({ onBack, highlightM
   const [modelSize, setModelSize] = useState<number>(0);
   const [batteryLevel, setBatteryLevel] = useState<number>(0);
   const [thermalStatus, setThermalStatus] = useState<ThermalStatus>('nominal');
+  const [downloadingVisionModels, setDownloadingVisionModels] = useState(false);
+  const [visionModelsProgress, setVisionModelsProgress] = useState(0);
+  const [visionModelsSize, setVisionModelsSize] = useState(0);
   const [providerToggleLoading, setProviderToggleLoading] = useState(false);
+  const [workerToggleLoading, setWorkerToggleLoading] = useState(false);
 
   // Modal state
   const [modalVisible, setModalVisible] = useState(false);
@@ -79,8 +93,10 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({ onBack, highlightM
   // Refs for scrolling
   const scrollViewRef = useRef<ScrollView>(null);
   const llmButtonRef = useRef<View>(null);
+  const visionButtonRef = useRef<View>(null);
 
   const modelManager = ModelDownloadManager.getInstance();
+  const visionDownloader = VisionModelDownloader.getInstance();
 
   // Helper function to show modal
   const showModal = (
@@ -99,10 +115,14 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({ onBack, highlightM
   // Handle highlighting and scrolling when highlightModel is set
   // Scroll to highlighted button when highlightModel prop changes
   useEffect(() => {
-    if (highlightModel === 'llm' && llmButtonRef.current) {
+    if (highlightModel) {
+      // Wait for layout to complete
       const timer = setTimeout(() => {
-        if (llmButtonRef.current) {
-          llmButtonRef.current.measureLayout(
+        const targetRef = highlightModel === 'llm' ? llmButtonRef : visionButtonRef;
+
+        if (targetRef.current) {
+          // Measure and scroll to the button
+          targetRef.current.measureLayout(
             scrollViewRef.current as any,
             (x, y) => {
               scrollViewRef.current?.scrollTo({ y: y - 100, animated: true });
@@ -119,6 +139,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({ onBack, highlightM
   useEffect(() => {
     loadSystemInfo();
     loadDownloadedModels();
+    loadVisionModels();
     loadBatteryInfo();
     loadThermalStatus();
     loadBatteryThreshold(); // Load saved threshold
@@ -184,8 +205,15 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({ onBack, highlightM
     }
   };
 
-  const loadThermalStatus = () => {
-    setThermalStatus('nominal');
+  const loadThermalStatus = async () => {
+    try {
+      const { ThermalMonitorService } = require('../services/ThermalMonitorService');
+      const status = await ThermalMonitorService.getInstance().getCurrentStatus();
+      setThermalStatus(status);
+    } catch (error) {
+      console.warn('Error getting thermal status:', error);
+      setThermalStatus('nominal'); // Fallback to nominal on error
+    }
   };
 
   const getThermalColor = (status: ThermalStatus) => {
@@ -201,6 +229,23 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({ onBack, highlightM
         return colors.status.error;
       default:
         return colors.text.tertiary;
+    }
+  };
+
+  const loadVisionModels = async () => {
+    const downloaded = await visionDownloader.areAllModelsDownloaded();
+    setVisionModelsDownloaded(downloaded);
+
+    if (downloaded) {
+      // Calculate total size of downloaded vision models
+      let totalSize = 0;
+      for (const model of VISION_MODELS) {
+        const size = await visionDownloader.getDownloadedModelSize(model);
+        totalSize += size;
+      }
+      setVisionModelsSize(totalSize);
+    } else {
+      setVisionModelsSize(0);
     }
   };
 
@@ -247,6 +292,26 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({ onBack, highlightM
           });
           return;
         }
+      }
+
+      // MUTUAL EXCLUSIVITY: Disable worker mode if enabled
+      if (imageWorkerEnabled) {
+        await setImageWorkerEnabled(false);
+        const workerService = VisionWorkerService.getInstance();
+        await workerService.stopWorkerMode();
+        try {
+          const faceService = FaceRecognitionService.getInstance();
+          await faceService.release();
+        } catch (error) {
+          console.warn('Error releasing vision models:', error);
+        }
+        setVisionModelsLoaded(false);
+        Toast.show({
+          type: 'info',
+          text1: 'worker mode disabled',
+          text2: 'provider mode enabled',
+          position: 'top',
+        });
       }
 
       // Load LLM model if not already loaded
@@ -296,6 +361,92 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({ onBack, highlightM
       await setProviderModeEnabled(value);
     } finally {
       setProviderToggleLoading(false);
+    }
+  };
+
+  const handleWorkerModeToggle = async (value: boolean) => {
+    setWorkerToggleLoading(true);
+    try {
+      if (value) {
+        // Check if vision models are downloaded
+        if (!visionModelsDownloaded) {
+          Toast.show({
+            type: 'error',
+            text1: 'vision models required',
+            text2: 'please download vision models first',
+            position: 'top',
+          });
+          return;
+        }
+
+      // Check battery level
+      if (batteryLevel < batteryThreshold) {
+        Toast.show({
+          type: 'error',
+          text1: 'battery too low',
+          text2: `please charge above ${batteryThreshold}%`,
+          position: 'top',
+        });
+        return;
+      }
+
+      // Check notification permission
+      const hasNotificationPermission = await checkNotificationPermission();
+      if (!hasNotificationPermission) {
+        const granted = await requestNotificationPermission();
+        if (!granted) {
+          Toast.show({
+            type: 'error',
+            text1: 'notification permission required',
+            text2: 'please enable notifications to see background service status',
+            position: 'top',
+          });
+          return;
+        }
+      }
+
+      // MUTUAL EXCLUSIVITY: Disable provider mode if enabled
+      if (providerModeEnabled) {
+        // setProviderModeEnabled will handle model unloading
+        await handleProviderModeToggle(false);
+        Toast.show({
+          type: 'info',
+          text1: 'provider mode disabled',
+          text2: 'worker mode enabled',
+          position: 'top',
+        });
+      }
+
+      // Load vision models if not already loaded
+      if (!visionModelsLoaded) {
+        Toast.show({
+          type: 'info',
+          text1: 'loading vision models...',
+          text2: 'this may take a moment',
+          position: 'top',
+        });
+
+        try {
+          const faceService = FaceRecognitionService.getInstance();
+          await faceService.initialize();
+          setVisionModelsLoaded(true);
+        } catch (error) {
+          Toast.show({
+            type: 'error',
+            text1: 'failed to load models',
+            text2: 'could not initialize vision models',
+            position: 'top',
+          });
+          return;
+        }
+      }
+    } else {
+        const workerService = VisionWorkerService.getInstance();
+        await workerService.stopWorkerMode();
+      }
+      setImageWorkerEnabled(value);
+    } finally {
+      setWorkerToggleLoading(false);
     }
   };
 
@@ -385,6 +536,96 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({ onBack, highlightM
               showModal('success', 'deleted', 'model removed successfully.');
             } catch (error: any) {
               showModal('error', 'error', error.message || 'failed to delete model');
+            }
+          },
+        },
+      ]
+    );
+  };
+
+  const handleDownloadVisionModels = async () => {
+    if (visionModelsDownloaded) {
+      Toast.show({
+        type: 'info',
+        text1: 'already downloaded',
+        text2: 'vision models are already on your device',
+        position: 'top',
+      });
+      return;
+    }
+
+    // Check available space - require at least 100MB free
+    const freeSpace = await modelManager.getAvailableSpace();
+    const requiredSpace = 100000000; // 100MB minimum
+    if (freeSpace < requiredSpace) {
+      showModal(
+        'warning',
+        'insufficient storage',
+        `need at least ${HardwareMonitor.formatBytes(requiredSpace)} free, but only ${HardwareMonitor.formatBytes(freeSpace)} available.`
+      );
+      return;
+    }
+
+    setDownloadingVisionModels(true);
+    setVisionModelsProgress(0);
+
+    try {
+      let totalProgress = 0;
+      let completedModels = 0;
+
+      await visionDownloader.downloadAllModels((modelName, progress) => {
+        if (progress.progress === 100) {
+          completedModels++;
+        }
+        // Average progress across all models
+        totalProgress = (completedModels * 100 + progress.progress) / VISION_MODELS.length;
+        setVisionModelsProgress(Math.round(totalProgress));
+      });
+
+      setVisionModelsDownloaded(true);
+      await loadVisionModels();
+
+      Toast.show({
+        type: 'success',
+        text1: 'vision models downloaded',
+        text2: 'you can now enable image worker mode',
+        position: 'top',
+      });
+    } catch (error: any) {
+      Toast.show({
+        type: 'error',
+        text1: 'download failed',
+        text2: error.message,
+        position: 'top',
+      });
+    } finally {
+      setDownloadingVisionModels(false);
+    }
+  };
+
+  const handleDeleteVisionModels = async () => {
+    const sizeText = visionModelsSize > 0
+      ? `and free up ${HardwareMonitor.formatBytes(visionModelsSize)}`
+      : '';
+
+    showModal(
+      'confirm',
+      'delete vision models?',
+      `this will delete all vision models ${sizeText}.`,
+      [
+        { text: 'cancel', onPress: () => setModalVisible(false), style: 'secondary' },
+        {
+          text: 'delete',
+          style: 'danger',
+          onPress: async () => {
+            setModalVisible(false);
+            try {
+              await visionDownloader.deleteAllModels();
+              setVisionModelsDownloaded(false);
+              await loadVisionModels();
+              showModal('success', 'deleted', 'vision models removed successfully.');
+            } catch (error: any) {
+              showModal('error', 'error', error.message || 'failed to delete models');
             }
           },
         },
@@ -502,6 +743,89 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({ onBack, highlightM
             </View>
           </View>
 
+          {/* Vision Models Card */}
+          <View style={styles.modelTerminalCard}>
+            <View style={styles.modelHeader}>
+              <View style={styles.terminalPrompt}>
+                <Text style={styles.terminalPromptText}>$</Text>
+              </View>
+              <Text style={styles.modelTerminalName}>vision models</Text>
+            </View>
+
+            <View style={styles.modelMetaRow}>
+              <Text style={styles.modelMetaLabel}>type:</Text>
+              <Text style={styles.modelMetaValue}>onnx runtime</Text>
+            </View>
+
+            <View style={styles.modelMetaRow}>
+              <Text style={styles.modelMetaLabel}>desc:</Text>
+              <Text style={styles.modelMetaValue}>face detection & age/gender estimation</Text>
+            </View>
+
+            {visionModelsSize > 0 && (
+              <View style={styles.modelMetaRow}>
+                <Text style={styles.modelMetaLabel}>size:</Text>
+                <Text style={styles.modelMetaValue}>{HardwareMonitor.formatBytes(visionModelsSize)}</Text>
+              </View>
+            )}
+
+            {/* Download Progress */}
+            {downloadingVisionModels && (
+              <View style={styles.terminalProgressContainer}>
+                <View style={styles.terminalProgressBar}>
+                  <View
+                    style={[
+                      styles.terminalProgressFill,
+                      { width: `${visionModelsProgress}%` },
+                    ]}
+                  />
+                </View>
+                <Text style={styles.terminalProgressText}>
+                  [{visionModelsProgress.toFixed(1)}%] downloading...
+                </Text>
+              </View>
+            )}
+
+            {/* Status Badge */}
+            {visionModelsDownloaded && !downloadingVisionModels && (
+              <View style={styles.modelStatusRow}>
+                <Text style={styles.modelStatusLabel}>status:</Text>
+                <Text style={styles.modelStatusReady}>● ready</Text>
+              </View>
+            )}
+
+            {/* Action Buttons */}
+            <View style={styles.modelActions}>
+              {!visionModelsDownloaded && !downloadingVisionModels && (
+                <AnimatedCornerBorder
+                  isActive={highlightModel === 'vision'}
+                  borderRadius={6}
+                  cornerSize={20}
+                  borderWidth={3}
+                  color={colors.terminal.green}
+                >
+                  <View ref={visionButtonRef}>
+                    <TouchableOpacity
+                      style={[
+                        styles.terminalButton,
+                        highlightModel === 'vision' && { borderWidth: 0, borderColor: 'transparent' }
+                      ]}
+                      onPress={handleDownloadVisionModels}>
+                      <Text style={styles.terminalButtonText}>[ download ]</Text>
+                    </TouchableOpacity>
+                  </View>
+                </AnimatedCornerBorder>
+              )}
+
+              {visionModelsDownloaded && !downloadingVisionModels && (
+                <TouchableOpacity
+                  style={styles.terminalButtonDanger}
+                  onPress={handleDeleteVisionModels}>
+                  <Text style={styles.terminalButtonDangerText}>[ delete ]</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+          </View>
         </View>
         </Accordion>
 
@@ -521,6 +845,27 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({ onBack, highlightM
                     <Switch
                       value={providerModeEnabled}
                       onValueChange={handleProviderModeToggle}
+                      trackColor={{ false: colors.input.border, true: colors.terminal.green }}
+                      thumbColor={colors.terminal.prompt}
+                    />
+                  )}
+                </View>
+              </View>
+            </View>
+
+            <View style={styles.styledBoxContainer}>
+              <View style={styles.styledBoxLabel}>
+                <Text style={styles.styledBoxLabelText}>worker mode</Text>
+              </View>
+              <View style={styles.styledBox}>
+                <View style={styles.switchRow}>
+                  <Text style={styles.styledBoxValue}>{imageWorkerEnabled ? 'enabled' : 'disabled'}</Text>
+                  {workerToggleLoading ? (
+                    <ActivityIndicator size="small" color={colors.terminal.green} />
+                  ) : (
+                    <Switch
+                      value={imageWorkerEnabled}
+                      onValueChange={handleWorkerModeToggle}
                       trackColor={{ false: colors.input.border, true: colors.terminal.green }}
                       thumbColor={colors.terminal.prompt}
                     />
@@ -551,6 +896,59 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({ onBack, highlightM
                       </Text>
                     </TouchableOpacity>
                   ))}
+                </View>
+              </View>
+            </View>
+          </View>
+        </Accordion>
+
+        {/* Worker Statistics */}
+        <Accordion title="worker statistics" icon="package" defaultExpanded={false}>
+          <View style={styles.accordionContent}>
+            <View style={styles.statsRow}>
+              <View style={styles.statBoxContainer}>
+                <View style={styles.statBoxLabel}>
+                  <Text style={styles.statBoxLabelText}>processed</Text>
+                </View>
+                <View style={styles.statBox}>
+                  <Text style={styles.statBoxValue}>{workerModeStats.tasksProcessed}</Text>
+                  <Text style={styles.statBoxUnit}>tasks</Text>
+                </View>
+              </View>
+
+              <View style={styles.statBoxContainer}>
+                <View style={styles.statBoxLabel}>
+                  <Text style={styles.statBoxLabelText}>detections</Text>
+                </View>
+                <View style={styles.statBox}>
+                  <Text style={styles.statBoxValue}>{workerModeStats.totalDetections}</Text>
+                  <Text style={styles.statBoxUnit}>found</Text>
+                </View>
+              </View>
+            </View>
+
+            <View style={styles.statsRow}>
+              <View style={styles.statBoxContainer}>
+                <View style={styles.statBoxLabel}>
+                  <Text style={styles.statBoxLabelText}>failed</Text>
+                </View>
+                <View style={styles.statBox}>
+                  <Text style={styles.statBoxValue}>{workerModeStats.tasksFailed}</Text>
+                  <Text style={styles.statBoxUnit}>tasks</Text>
+                </View>
+              </View>
+
+              <View style={styles.statBoxContainer}>
+                <View style={styles.statBoxLabel}>
+                  <Text style={styles.statBoxLabelText}>avg time</Text>
+                </View>
+                <View style={styles.statBox}>
+                  <Text style={styles.statBoxValue}>
+                    {workerModeStats.avgProcessingTimeMs > 0
+                      ? (workerModeStats.avgProcessingTimeMs / 1000).toFixed(1)
+                      : '0.0'}
+                  </Text>
+                  <Text style={styles.statBoxUnit}>seconds</Text>
                 </View>
               </View>
             </View>
